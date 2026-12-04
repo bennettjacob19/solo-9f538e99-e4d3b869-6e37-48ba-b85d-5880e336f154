@@ -24,6 +24,18 @@ from typing import Sequence
 IGNORE_INDEX = -100
 
 
+class SampleExceedsShortLen(ValueError):
+    """拆包时存在单条样本长度超过新短包长（无法整条放入任何短包）。"""
+
+    def __init__(self, short_pack_len: int, offending: Sequence["Sample"]):
+        self.short_pack_len = short_pack_len
+        self.offending = list(offending)
+        ids = ", ".join(s.sample_id for s in self.offending)
+        super().__init__(
+            f"样本 {ids} 的长度超过短包长 {short_pack_len}（样本须整条入包，不能再拆样本）"
+        )
+
+
 @dataclass(frozen=True)
 class Sample:
     """一条生产端提交的样本。"""
@@ -83,6 +95,46 @@ def select_combo(queue: Sequence[Sample], pack_len: int) -> list[Sample]:
     for i in chosen_indices:  # 下标元组按候选处理顺序递增
         chosen.append(candidates[i])
     return chosen
+
+
+def partition_ordered_groups(
+    samples: Sequence[Sample], short_pack_len: int
+) -> list[list[Sample]]:
+    """拆包：按原顺序把完整样本切成连续的短包分组。
+
+    规则（对应“按原顺序把完整样本分到短包里，各包补齐到新包长”）：
+
+    * 不拆分任何单条样本；任一样本 ``length > short_pack_len`` 都抛
+      :class:`SampleExceedsShortLen`，并携带全部超长样本（调用方据此报出编号，
+      且不得产生任何状态变更）。
+    * 分组保持样本在原包中的先后顺序，且每组是一段**连续**子序列
+      （短包 1 取最前面的若干条，短包 2 接其后，依此类推）。
+    * 贪心“当前组还放得下就继续放，下一条放不下就封本组、另起一组”，
+      即每次取最长可行前缀。该策略得到的分组数最少：任意可行切分的第一刀
+      不会超过贪心的切点，而更短的后缀所需分组数不会更多（交换论证）。
+    * 每组总长度必然 ``<= short_pack_len``；补齐由 :func:`build_package`
+      统一完成（短包长度恒为 ``short_pack_len``）。
+    """
+    if short_pack_len < 1:
+        raise ValueError(f"短包长必须 >= 1，收到 {short_pack_len}")
+
+    offending = [s for s in samples if s.length > short_pack_len]
+    if offending:
+        raise SampleExceedsShortLen(short_pack_len, offending)
+
+    groups: list[list[Sample]] = []
+    current: list[Sample] = []
+    used = 0
+    for sample in samples:
+        if current and used + sample.length > short_pack_len:
+            groups.append(current)
+            current = []
+            used = 0
+        current.append(sample)
+        used += sample.length
+    if current:
+        groups.append(current)
+    return groups
 
 
 @dataclass(frozen=True)

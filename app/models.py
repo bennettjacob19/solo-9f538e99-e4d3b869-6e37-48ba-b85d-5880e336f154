@@ -94,12 +94,77 @@ class AckIn(BaseModel):
     package_no: int = Field(..., ge=1, description="要确认的包号（每轮单调递增，从 1 开始）。")
 
 
+class SplitRequest(BaseModel):
+    """拆包请求体。
+
+    规范字段为 ``short_pack_len``（更小的新包长）；为兼容不同调用习惯，
+    服务端还接受 ``new_pack_len / split_pack_len / short_len /
+    target_pack_len / pack_len`` 等别名（见 main.resolve_short_pack_len）。
+    """
+
+    model_config = {"extra": "allow", "populate_by_name": True}
+
+    short_pack_len: int | None = Field(
+        default=None,
+        ge=1,
+        le=256,
+        description="短包新包长：必须小于被拆普通包的 pack_len，且 1..=256。",
+        examples=[8],
+    )
+
+
+class SplitByPackageIn(BaseModel):
+    """``POST /rounds/{id}/split`` 别名路由的请求体：显式带原包号。"""
+
+    model_config = {"extra": "allow", "populate_by_name": True}
+
+    package_no: int = Field(..., ge=1, description="当前未确认的普通包号。")
+    short_pack_len: int | None = Field(default=None, ge=1, le=256, examples=[8])
+
+
 class SampleSpanOut(BaseModel):
     sample_id: str
     seq: int
     start: int
     length: int
     end: int
+
+
+class SplitPackageItemOut(BaseModel):
+    """拆包回执中的一个短包计划。"""
+
+    package_no: int
+    package_id: str
+    split_index: int = Field(..., description="在拆包组内的序号，从 1 开始（即领取顺序）。")
+    split_group_size: int
+    pack_len: int
+    pad_token_id: int
+    sample_count: int
+    real_token_count: int
+    padding_count: int
+    sample_ids: list[str] = Field(..., description="该短包按原顺序包含的样本编号。")
+    samples: list[SampleSpanOut]
+
+
+class SplitReceiptOut(BaseModel):
+    """拆包回执：列出短包号及对应样本编号；重试返回同一原计划。"""
+
+    status: Literal["split"] = "split"
+    round_id: str
+    original_package_no: int
+    original_package_id: str
+    original_pack_len: int
+    short_pack_len: int
+    split_count: int
+    replayed: bool = Field(False, description="True 表示拆包已生效，本次是同参数重试，返回原计划。")
+    replay_count: int = 0
+    split_ms: float = Field(..., description="拆包请求服务端耗时（毫秒）：校验、顺序分组、分配短包号与建计划。")
+    created_at: str
+    packages: list[SplitPackageItemOut]
+    sample_ids: list[str] = Field(..., description="整组短包按顺序覆盖的全部样本编号。")
+    inflight_sample_count: int
+    outstanding_package_no: int | None
+    message: str | None = None
 
 
 class PackageOut(BaseModel):
@@ -130,8 +195,23 @@ class PackageOut(BaseModel):
     real_token_count: int
     sample_count: int
     samples: list[SampleSpanOut]
-    wait_ms: float = Field(..., description="等包耗时（毫秒）：本次凑包从领包到封包的等待时长。")
+    wait_ms: float = Field(
+        ...,
+        description="本次领取交付耗时（毫秒）。普通包为从领包到封包（含凑包等待与张量构造）；"
+        "短包首次领取为从该请求进入到短包张量准备完成（张量准备计入本请求），重领回传首次值。",
+    )
     sealed_at: str = Field(..., description="封包时间（ISO 8601，UTC）。")
+    kind: Literal["normal", "short"] = Field(
+        "normal", description="包类型：normal 为普通队列包；short 为 OOM 拆包生成的短包。"
+    )
+    split_of_package_no: int | None = Field(
+        None, description="短包所属的原普通包号；普通包为 null。"
+    )
+    split_index: int | None = Field(None, description="短包在拆包组内的顺序号（从 1 开始）。")
+    split_group_size: int | None = Field(None, description="该拆包组的短包总数。")
+    prepare_ms: float | None = Field(
+        None, description="张量准备（build_package：拼接/位置/掩码/标签）实测耗时（毫秒）。"
+    )
 
 
 class EmptyClaimOut(BaseModel):
@@ -172,6 +252,19 @@ class RoundInfoOut(BaseModel):
     outstanding_package_no: int | None
     inflight_sample_count: int
     unconfirmed_sample_limit: int
+    split_group_count: int = Field(0, description="本轮回放中已发生的拆包组数（按原普通包号计）。")
+    active_split_group_count: int = Field(
+        0, description="尚有短包未全部确认的拆包组数。"
+    )
+    superseded_package_count: int = Field(
+        0, description="已被拆包短包替换、不再作为领取槽位的原普通包数。"
+    )
+    outstanding_kind: Literal["normal", "short"] | None = Field(
+        None, description="当前未确认槽位上的包类型。"
+    )
+    outstanding_split_of: int | None = Field(
+        None, description="当前未确认短包所属的原普通包号。"
+    )
 
 
 class SampleAcceptedOut(BaseModel):
@@ -191,6 +284,26 @@ class AckOut(BaseModel):
     package_no: int
     duplicate: bool = Field(..., description="True 表示重复确认，未推进任何状态、未重复释放名额。")
     advanced: bool = Field(..., description="是否发生了新的确认推进（首次确认当前未确认包）。")
+    result: Literal["advanced", "duplicate", "superseded"] = Field(
+        "duplicate",
+        description="advanced=首次确认当前包并释放名额；duplicate=重复/非当前包确认，不推进；"
+        "superseded=确认的原包已被拆包短包替换，仅提示，名额不动。",
+    )
     released_sample_count: int = 0
     inflight_sample_count: int
     outstanding_package_no: int | None = None
+    kind: Literal["normal", "short"] = "normal"
+    superseded: bool = Field(False, description="True 表示被确认的原普通包已被短包组替换。")
+    replaced_by_package_nos: list[int] = Field(
+        default_factory=list, description="原包被拆成的短包号列表（按领取顺序）。"
+    )
+    short_pack_len: int | None = None
+    next_short_package_no: int | None = Field(
+        None, description="刚确认的短包所在拆包组中，下一个待领短包号；无则 null。"
+    )
+    reason: str | None = Field(
+        None,
+        description="未推进原因，如 already_acked / not_current_outstanding / "
+        "package_superseded_by_split。",
+    )
+    message: str | None = None

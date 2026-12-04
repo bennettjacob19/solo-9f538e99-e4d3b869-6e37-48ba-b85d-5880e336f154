@@ -1,13 +1,21 @@
-# Token Packing API —— 微调语言模型的单训练端打包 API
+# Token Packing API —— 微调语言模型的单训练端打包 API（含显存不足短包拆包）
 
 微调时短样本右侧补齐会浪费算力。本服务用 FastAPI 实现一个**单训练端打包接口**：
 生产端陆续提交编号唯一的 token ID 序列，服务端按轮次配置把样本整条打包、
 用“填充位最少”的组合算法凑包，返回补齐后的训练张量（token、样本内位置、
 块内因果掩码、下一 token 标签、损失掩码），训练端凭包号领取与确认。
 
+当训练端**显存不足（OOM）**时，可凭当前**未确认的普通包号**和一个**更小的包长**
+请求**拆包**：服务端按原顺序把完整样本分到若干短包里、各包补齐到新包长，
+回执列出短包号及对应样本编号与耗时；训练端随后仍用原 `GET /claim` 接口
+按顺序续领短包、未确认重领同一包、逐包确认释放名额。
+
 - 技术栈：FastAPI + Pydantic v2 + asyncio（进程内状态，单容器/单进程即可）
-- 交互文档：启动后打开 <http://localhost:8000/docs>（根路径 `/` 会自动跳转 `/docs`）
-- 附端到端样例：`examples/demo_client.py`（仅标准库）、`examples/curl_walkthrough.sh`
+- 交互文档：启动后打开 <http://localhost:8000/docs>（根路径 `/` 会自动跳转 `/docs`），
+  拆包接口在 **split** 分组（`POST /rounds/{id}/packages/{no}/split`）
+- 附端到端样例：`examples/demo_client.py`（主流程 63 项检查）、
+  `examples/split_demo.py`（拆包续领 92 项检查，均仅用标准库）、
+  `examples/curl_walkthrough.sh`、`examples/curl_split_walkthrough.sh`
 
 ---
 
@@ -37,9 +45,20 @@
 | 凭包号确认才释放名额 | `POST /rounds/{id}/packages/{package_no}/ack`；只有确认号等于当前 outstanding 包才清槽并释放该包样本配额 |
 | 重复确认不推进 | 对已确认/历史包的 ack 返回 `duplicate=true, advanced=false`，幂等，不重复释放、不动当前新包、不推进包号 |
 | 无样本时区分暂空和已结束 | 进行中且等满窗口无样本：`HTTP 200 {"status":"empty",...}`；finish 且队列排空、无未确认包：`HTTP 410 {"status":"ended",...}` |
-| 附样例 | `examples/demo_client.py`（63 项客户端自检）、`examples/curl_walkthrough.sh` |
-| Docker Compose 启动，从 /docs 操作 | `Dockerfile` + `docker-compose.yml`，启动后访问 `/docs` |
-| 自测晚到和重领 | `tests/test_api.py` 中 `test_late_arrival_*`、`test_happy_path_...`、`test_concurrent_claims_...` 等 21 个用例全部通过 |
+| **OOM 凭未确认普通包号 + 更小包长请求拆包** | `POST /rounds/{id}/packages/{no}/split`，body `{"short_pack_len": S}`（`S < 原 pack_len`，1..256）；另有别名 `POST /rounds/{id}/split`（body 带 `package_no`），并兼容 `new_pack_len/split_pack_len/short_len/pack_len` 等字段名与 `?short_pack_len=` 查询参数 |
+| **按原顺序把完整样本分到短包，各包补齐到新包长** | `packing.partition_ordered_groups` 把原包样本切成连续分组（贪心最长可行前缀，分组数最少）；每个短包用同一 `build_package` 补齐到 `short_pack_len` 并生成全套张量；样本绝不二次拆分 |
+| **拆包回执列出短包号及对应样本编号** | 回执 `SplitReceiptOut`：`packages[].package_no`（全局递增新包号）、`packages[].sample_ids` 与 `samples` 分段、`split_count`、`sample_ids`（全覆盖原序）、`split_ms`（拆包执行耗时）、`outstanding_package_no` |
+| **单条样本超长就报出编号，原包仍可重领** | 分组前校验，任一 `样本长度 > short_pack_len` → `422 split_sample_too_long`，`details.sample_id` 为首个超长编号、`details.offending_samples` 列出全部；**零状态变更**，原包仍是 outstanding，`GET /claim` 重领原包内容不变 |
+| **原包已确认就拒绝首次拆包** | 目标包已 ack 或不是当前 outstanding 普通包 → `409 split_rejected`（`details.package_acked`）；短包再拆 → `409 package_not_splittable`；包/轮次不存在 → 404 |
+| **拆包生效后同请求重试返回原计划** | 同一原包 + 同一短包长的重试返回同一组短包号/映射与首次 `split_ms`，`replayed=true, replay_count+1`，不新建包；不同短包长 → `409 split_plan_conflict` |
+| **再确认原包提示已被短包替换，名额不动** | ack 被替换的原包返回 `200` 且 `result="superseded", advanced=false, superseded=true, replaced_by_package_nos=[...]`、`released_sample_count=0`、`inflight` 不变；重复 ack 原包仍是该提示 |
+| **训练端用原接口按顺序领短包，未确认重领同一包** | 拆包后 `outstanding` 切换为组内第 1 个短包；`GET /claim` 首次领取返回 `replayed=false`（此刻才构造该短包张量，`wait_ms/prepare_ms` 报耗时），再次 claim 返回同一短包 `replayed=true`；ack 后下一次 claim 自动交付组内下一个短包 |
+| **只有当前已领到的短包能首次确认并释放本包名额** | ack 仅对 `outstanding` 且已首次领取（`delivered`）的包推进；未领取就 ack 首个短包 → `409 short_package_not_claimed`；提前 ack 组内后续短包 → `200 advanced=false/duplicate=true` 不释放；短包 ack 释放**本包**样本数，配额计数包含全部未确认短包 |
+| **整组确认完才从普通队列领下一包** | claim 在普通凑包循环前优先交付拆包组内未确认短包；全部短包 ack 后才回到 `round.queue` 按原选包逻辑封普通包；拆包期间生产端提交的新样本照常入普通队列并受同一 `max_unconfirmed_samples` 配额约束 |
+| **拆包回执与短包首次领取各报耗时，张量准备计入实际请求** | 回执 `split_ms`（校验+分组+分配短包号+建计划）；短包首次 claim 的 `wait_ms` 覆盖该请求内 `build_package` 张量准备，`prepare_ms` 单独给出张量构造毫秒数；重领回传首次 `wait_ms` |
+| 附样例 | `examples/demo_client.py`（63 项客户端自检）、`examples/split_demo.py`（拆包续领 92 项自检）、`examples/curl_walkthrough.sh`、`examples/curl_split_walkthrough.sh` |
+| Docker Compose 启动，从 /docs 操作 | `Dockerfile` + `docker-compose.yml`（compose v2 `config` 校验通过），启动后访问 `/docs`；拆包接口在 **split** 分组，附 `examples/curl_split_walkthrough.sh` 逐步脚本 |
+| 自测晚到/重领/拆包两条主线 | `tests/test_api.py` 14 个（含 `test_late_arrival_*`）、`tests/test_split.py` 13 个（含 `test_split_sample_too_long_...` 单条超长、`test_split_full_flow_..._late_ack...` 迟到原包确认）、`tests/test_packing.py` 7 个，**合计 34 个用例全部通过** |
 
 ---
 
@@ -48,18 +67,21 @@
 ```
 /workspace
 ├── app/
-│   ├── main.py        # FastAPI 路由、异常映射、OpenAPI 元数据
-│   ├── models.py      # Pydantic 请求/响应模型与字段约束
-│   ├── store.py       # 轮次状态机、asyncio 编排、配额、重领/确认
-│   └── packing.py     # 选样 DP、补齐、位置/因果掩码/标签构造（纯函数）
+│   ├── main.py        # FastAPI 路由、异常映射、OpenAPI 元数据（含 /split 路由）
+│   ├── models.py      # Pydantic 请求/响应模型与字段约束（含 SplitReceiptOut 等）
+│   ├── store.py       # 轮次状态机、asyncio 编排、配额、重领/确认、拆包计划与短包续领
+│   └── packing.py     # 选样 DP、有序拆包分组、补齐、位置/因果掩码/标签构造（纯函数）
 ├── tests/
 │   ├── test_packing.py  # 选样算法与张量约定单测（7 个）
-│   └── test_api.py      # HTTP 端到端/并发/晚到/重领/配额/空结束（14 个）
+│   ├── test_api.py      # HTTP 端到端/并发/晚到/重领/配额/空结束（14 个）
+│   └── test_split.py   # 拆包分组纯逻辑 + 拆包/重试/替换 ack/短包续领/超长/并发（13 个）
 ├── examples/
-│   ├── demo_client.py     # 零依赖端到端样例（含客户端张量复核）
-│   └── curl_walkthrough.sh# curl 全流程脚本
+│   ├── demo_client.py          # 零依赖主流程端到端样例（含客户端张量复核，63 项检查）
+│   ├── split_demo.py          # 零依赖拆包 OOM 续领样例（92 项检查，含两条指定自测主线）
+│   ├── curl_walkthrough.sh    # curl 主流程脚本
+│   └── curl_split_walkthrough.sh # curl 拆包全流程脚本（可对照 /docs 点击）
 ├── scripts/
-│   └── run_selftest.sh    # pytest + 起服务 + 跑样例 的一键自测
+│   └── run_selftest.sh    # pytest + 起服务 + 跑两个样例 的一键自测
 ├── Dockerfile
 ├── docker-compose.yml
 ├── requirements.txt       # 运行依赖（与实测版本对齐）
@@ -103,10 +125,12 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ```bash
 # 先启动服务，然后：
-python3 examples/demo_client.py http://127.0.0.1:8000
+python3 examples/demo_client.py http://127.0.0.1:8000        # 主流程（63 项检查）
+python3 examples/split_demo.py http://127.0.0.1:8000         # 拆包短包续领（92 项检查）
 # 或：
 bash examples/curl_walkthrough.sh
-# 一键自测（自动跑 pytest、起临时服务、跑样例）：
+bash examples/curl_split_walkthrough.sh http://127.0.0.1:8000
+# 一键自测（自动跑 pytest、起临时服务、跑两个样例）：
 PYTHON=python3 bash scripts/run_selftest.sh
 ```
 
@@ -131,6 +155,37 @@ PYTHON=python3 bash scripts/run_selftest.sh
    直接用即可，不要重复训练/重复确认。
 5. 重复 ack 同一包号是安全的幂等操作（`duplicate:true`，不推进）。
 6. 可用 `GET /rounds/{round_id}` 查看队列、未确认包号、未确认样本计数等状态。
+
+### 4.1 显存不足时在 /docs 演示短包续领（split 分组）
+
+1. 先用常规流程开轮、交样、`GET /claim` 领到一个**未确认的普通包**（记下 `package_no`，
+   例如 `1`，以及开轮 `pack_len`，例如 24）。
+2. 打开 **split** 分组的
+   `POST /rounds/{round_id}/packages/{package_no}/split`，Try it out，
+    body 填 `{"short_pack_len": 8}`（必须 **小于原包长**；也可改用
+   `POST /rounds/{round_id}/split` 并在 body 里带 `"package_no": 1`）。
+3. 查看回执 `SplitReceiptOut`：`packages` 按领取顺序列出每个**短包号**
+   （全局递增，如 `[2,3,4]`）及其 `sample_ids`（如 `["sp-001"]`、
+   `["sp-002"]`、`["sp-003","sp-004"]`）、补齐数与 `split_ms`。
+   - 若返回 `422 split_sample_too_long`：看 `error.details.sample_id`
+     与 `offending_samples`，就是超长单条样本编号；原包仍可 `GET /claim` 重领。
+   - 若返回 `409 split_rejected`：原包已确认，不能首次拆包。
+4. 用**同一个 split 请求再 Execute 一次**：得到 `replayed:true` 的同一原计划。
+5. （可选）对原包号发 `POST .../packages/1/ack`：返回
+   `result:"superseded"`、`replaced_by_package_nos:[2,3,4]`、
+   `advanced:false`、`released_sample_count:0`——提示已被短包替换，名额不动。
+6. 回到 **packages** 分组，反复调用 `GET /rounds/{round_id}/claim`：
+   - 第 1 次返回短包 `p2`（`kind:"short"`、`split_index:1`、`replayed:false`，
+     含补齐到 8 的全套张量与 `wait_ms/prepare_ms`）；
+   - 不确认再调一次，返回同一 `p2`（`replayed:true`、`reclaim_count` 递增）；
+   - 调 `POST .../packages/2/ack` 首次确认，只释放 p2 内样本名额；
+   - 继续 `GET /claim` 领 `p3`、`p4`，逐包重领/确认，直到整组完成。
+7. 整组确认完后再 `GET /claim`，才会从普通队列封下一个普通包
+   （拆包期间生产端新提交的样本就在队列里等着）。
+
+脚本化复现：`bash examples/curl_split_walkthrough.sh http://localhost:8000`
+（与 /docs 点击发出的请求完全一致）；零依赖自动化演示：
+`python3 examples/split_demo.py http://localhost:8000`。
 
 ---
 
@@ -193,6 +248,12 @@ curl -X POST http://localhost:8000/rounds -H 'Content-Type: application/json' -d
 先做一次最优组合选择，若不满足封包条件则在 Condition 上等待新样本
 （每次被唤醒都重新选组合），直到满足任一封包条件。`wait_ms` 即该窗口耗时。
 
+> 拆包生效后，`GET /claim` 的语义不变但交付对象变为拆包组内的短包：
+> 严格按回执短包号顺序，每个短包**首次领取**时构造张量并返回
+> `replayed:false`（`wait_ms` 含张量准备、`kind:"short"`），
+> 未确认再次领取返回同一短包 `replayed:true`；整组短包确认完后才恢复普通队列封包。
+> 详见下文 **5.6 节《`POST .../packages/{package_no}/split` —— 显存不足拆短包》**。
+
 ### 5.5 `POST /rounds/{round_id}/packages/{package_no}/ack` —— 确认包
 
 - 确认号 == 当前唯一未确认包号：`200 {"duplicate":false,"advanced":true,
@@ -204,15 +265,100 @@ curl -X POST http://localhost:8000/rounds -H 'Content-Type: application/json' -d
 - 另有请求体别名 `POST /rounds/{round_id}/ack`，body 为
   `{"package_no": 1}`，行为相同。
 
-### 5.6 查询类
+### 5.6 `POST /rounds/{round_id}/packages/{package_no}/split` —— 显存不足拆短包
+
+请求体：
+
+| 字段 | 类型 | 必填 | 约束 / 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `short_pack_len` | int | 是* | `1..256` 且 **< 原包 `pack_len`** | 短包补齐后的固定新包长 |
+
+\* 也接受别名 `new_pack_len / split_pack_len / short_len / target_pack_len /
+new_length / short_length / pack_len`，或查询参数 `?short_pack_len=`；
+全部缺失返回 `422 missing_short_pack_len`。另有别名路由
+`POST /rounds/{round_id}/split`，请求体改为 `{"package_no": N,
+"short_pack_len": S}`（`package_no` 必填）。
+
+```bash
+curl -X POST http://localhost:8000/rounds/r1/packages/1/split \
+  -H 'Content-Type: application/json' -d '{"short_pack_len": 8}'
+```
+
+成功 `200`（首次 `replayed:false`；同参重试 `replayed:true` 且返回同一计划）：
+
+```json
+{
+  "status": "split",
+  "round_id": "r1",
+  "original_package_no": 1,
+  "original_package_id": "r1-p0001",
+  "original_pack_len": 24,
+  "short_pack_len": 8,
+  "split_count": 3,
+  "replayed": false,
+  "replay_count": 0,
+  "split_ms": 0.046,
+  "created_at": "2026-12-04T01:10:00+00:00",
+  "packages": [
+    {"package_no": 2, "package_id": "r1-p0002", "split_index": 1,
+     "split_group_size": 3, "pack_len": 8, "pad_token_id": 0,
+     "sample_count": 1, "real_token_count": 6, "padding_count": 2,
+     "sample_ids": ["sp-001"],
+     "samples": [{"sample_id": "sp-001", "seq": 1, "start": 0, "length": 6, "end": 6}]},
+    {"package_no": 3, "..." : "..."},
+    {"package_no": 4, "sample_ids": ["sp-003", "sp-004"], "padding_count": 0}
+  ],
+  "sample_ids": ["sp-001", "sp-002", "sp-003", "sp-004"],
+  "inflight_sample_count": 5,
+  "outstanding_package_no": 2,
+  "message": "已按原顺序……"
+}
+```
+
+分组规则：原包 `samples` 本就按队列原序；拆包再按该顺序做**连续切分**
+（贪心“当前组放得下就继续，放不下就封组”，等价于最长可行前缀、分组数最少），
+每条样本完整入一个短包，短包之间不重不漏；每个短包随后在首次
+`GET /claim` 时由与普通包相同的 `build_package` 补齐到 `short_pack_len`
+并构造 `token_ids/position_ids/causal_mask/labels/loss_mask`。
+
+错误码（统一错误体）：
+
+| HTTP | `error.code` | 触发条件 | 状态影响 |
+| --- | --- | --- | --- |
+| 404 | `round_not_found` / `package_not_found` | 轮次或原包号不存在 | 无 |
+| 409 | `split_rejected` | 原包已 ack，或不是当前 outstanding 普通包（首次拆包被拒） | 无 |
+| 409 | `package_not_splittable` | 对 `kind:"short"` 的短包再次拆包 | 无 |
+| 409 | `split_plan_conflict` | 同一原包已按另一 `short_pack_len` 拆过 | 无（原计划保留） |
+| 422 | `split_len_not_smaller` | `short_pack_len >= 原 pack_len` | 无 |
+| 422 | `missing_short_pack_len` | body/查询均未给包长 | 无 |
+| 422 | `split_sample_too_long` | 存在样本长度 > 新包长；`details.sample_id` 报首个编号、`details.offending_samples` 列全部 | **无任何变更**，原包仍 outstanding 可重领 |
+
+拆包后的领取/确认完全复用原接口，响应在 `PackageOut`/`AckOut` 上增量字段：
+
+- `PackageOut` 新增 `kind`（`normal`/`short`）、`split_of_package_no`、
+  `split_index`、`split_group_size`、`prepare_ms`（张量准备毫秒）；
+  短包首次 claim 的 `wait_ms` 从请求进入计到张量准备完成（含 `build_package`），
+  重领回传首次值。
+- `AckOut` 新增 `result`（`advanced`/`duplicate`/`superseded`）、
+  `superseded`、`replaced_by_package_nos`、`short_pack_len`、
+  `next_short_package_no`、`reason`、`message`；旧字段 `duplicate/advanced/...`
+  语义不变，老客户端无需改动。
+- 额外的顺序保护：短包尚未经 `GET /claim` 首次领取就直接 ack 其包号 →
+  `409 short_package_not_claimed`；提前 ack 组内后续短包 →
+  `200 {advanced:false, duplicate:true, reason:"not_current_outstanding"}`。
+- `GET /rounds/{id}` 新增 `split_group_count`、`active_split_group_count`、
+  `superseded_package_count`、`outstanding_kind`、`outstanding_split_of`；
+  410 `ended` 响应新增 `superseded_count`（被替换而从未 ack 的原包数）。
+
+### 5.7 查询类
 
 - `GET /rounds`：全部轮次摘要。
-- `GET /rounds/{round_id}`：单轮状态（计数、`outstanding_package_no` 等）。
+- `GET /rounds/{round_id}`：单轮状态（计数、`outstanding_package_no`、拆包组计数等）。
 - `GET /rounds/{round_id}/packages/{package_no}`：按包号查看已封包内容
-  （重领的官方路径仍是 `GET /claim`）。
+  （对未首次领取的短包会即时构造张量；重领的官方路径仍是 `GET /claim`）。
 - `GET /healthz`：健康检查；`GET /docs`：Swagger UI；`/openapi.json`：schema。
 
-### 5.7 统一错误体
+### 5.8 统一错误体
 
 ```json
 { "error": { "code": "unconfirmed_quota_exceeded",
@@ -278,36 +424,61 @@ row 5..7 (pad): 0 0 0 0 0 0 0 0      # 填充查询行全屏蔽
 
 - 单 uvicorn 进程 + asyncio；每个轮次有：
   - `lock`（`asyncio.Lock`，同时作为 `Condition` 的底层锁）保护队列/包状态；
-  - `claim_lock` 串行化领包编排，保证两个并发 claim 不会各封一包；
+  - `claim_lock` 串行化领包/拆包编排（split 与 claim 取同一把锁），
+    保证两个并发 claim 不会各封一包、两个并发 split 只建一个计划；
   - `Condition` 让凑包等待可被新样本/finish 唤醒。
-- “未确认包”单槽 `Round.outstanding`：封包即交付并占用该槽，ack 才清空。
-- 配额计数 `inflight = len(queue) + len(outstanding.samples)`，
-  即“已提交但尚未被包级确认”的全部样本；ack 按包号整包释放。
-- 重复 ack、错误包号、ack 旧包但已有新包等场景均有测试覆盖
-  （`test_historical_duplicate_ack_must_not_clear_new_outstanding`）。
+- “未确认包”单槽 `Round.outstanding`：封包/拆包即交付并占用该槽，ack 才清空。
+  拆包时该槽从原普通包切换为组内第 1 个短包；原包置 `superseded` 但保留在
+  `packages` 中（其 ack 永远走 `result=superseded` 提示分支）。
+- 配额计数 `inflight = len(queue) +（普通 outstanding 包样本数）
+  + Σ 所有未确认拆包短包样本数`，即“已提交但尚未被包级确认”的全部样本；
+  普通包 ack 整包释放；短包 ack 只释放本短包样本；被替换原包的 ack 不释放。
+- 拆包计划 `Round.splits[原包号] = SplitPlan(有序短包列表)` 是幂等锚点：
+  同参重试返回原计划，异参冲突；`first_pending_short()` 保证短包严格按组内顺序交付。
+- 重复 ack、错误包号、ack 旧包但已有新包、迟到 ack 被替换原包、未领取先 ack 短包等
+  场景均有测试覆盖（`tests/test_api.py`、`tests/test_split.py`）。
 - 客户端断开会取消正在等待的 claim，不会留下半成品包；未封包的样本仍在队列。
+  拆包请求本身只做纯规划与建计划（无长等待），失败（含单条超长）不产生任何状态变更。
 
 ---
 
 ## 8. 自测结果（摘要，完整见 `TEST_REPORT.md`）
 
-- `pytest tests/ -q`：**21 passed**（算法 7 + API 14），其中明确包含：
+- `pytest tests/ -q`：**34 passed**（算法 7 + API 14 + 拆包 13），其中明确包含：
   - 晚到样本：claim 等待 0.5s 后提交长度 24 的样本，与队首 6 长度样本
-    同包封包（合计 30 达到 `min_tokens=30`，`wait_ms≈801` 的真实样例见下）；
+    同包封包（合计 30 达到 `min_tokens=30`）；真实服务实测 `wait_ms=800.78`；
   - 晚到且更优填充：等待中出现零填充组合立即封包；
   - 重领：并发/串行两次 claim 得到同一包号，`replayed` 一 False 一 True；
   - 重复确认幂等不推进、旧包重复 ack 不清新包；
-  - 配额达限 409、ack 释放后可再提交；
-  - 暂空 200 / 结束 410；finish 把低于期望量的残余队列立即封包。
-- 真实 uvicorn + `examples/demo_client.py`：**63 项检查全部 ✅，退出码 0**，
-  其中晚到包实测 `wait_ms=801.0`、`padding_count=0`，并打印了 24×24
-  块内因果掩码可视化；该样例用**系统 Python 3.11.2（无第三方包）**同样跑通。
-- `examples/curl_walkthrough.sh` 打真实服务：全流程 exit 0；
-  其中“无晚到样本 + `min_tokens=20` + 等待 3s”实测到时限封包
-  `wait_ms=3000.0, padding=18`；重领 `replayed=true`；空响应
-  `HTTP 200 status=empty waited_ms=3000`；结束 `HTTP 410 status=ended`。
-- `/docs` 返回 200（Swagger UI 标题为中文服务名），`/openapi.json`
-  含全部 9 个路径、10 个 schema；`docker-compose.yml` 通过 YAML 结构校验。
+  - 配额达限 409、ack 释放后可再提交；暂空 200 / 结束 410；
+  - **拆包主流程**：24 长原包（样本 6/4/5/3）按 8 拆为 `[sp-001]→p2`、
+    `[sp-002]→p3`、`[sp-003,sp-004]→p4`；回执 `split_ms≈0.045`；
+    同参重试 `replayed=true` 且短包号不变；异长度 409；
+  - **迟到的原包确认**：拆包后 ack p1 返回 `result=superseded`、
+    `replaced_by_package_nos=[2,3,4]`、`advanced=false`、名额始终为 4+1；
+    整组确认后再 ack 原包仍是替换提示且不会重复释放；
+  - **单条超长**：len12 样本请求短包长 8 → `422 split_sample_too_long`
+    且 `details.sample_id="too-long"`；失败后 `split_group_count=0`、
+    原包 claim 重领内容逐 token 一致；改用 12 拆包成功；
+  - 短包首次领取 `wait_ms≈0.04~0.06ms`（含 `prepare_ms≈0.03~0.04ms`
+    张量准备），重领回传首次值；未领取先 ack 首个短包 409；
+    提前 ack 后续短包不释放；并发两个 split 只建一个计划；
+  - 整组确认完才领到拆包期间提交的普通队列新样本（p5，`kind=normal`）。
+- 真实 uvicorn（与 Dockerfile CMD 相同的
+  `uvicorn app.main:app --host 0.0.0.0 --port 8000`）+ 样例客户端：
+  - `examples/demo_client.py`：**63 项检查全部 ✅，退出码 0**；
+  - `examples/split_demo.py`：**92 项检查全部 ✅，退出码 0**
+    （venv Python 3.11 与**系统 `/usr/bin/python3` 3.11.2 无第三方包**各跑一遍）；
+  - `examples/curl_split_walkthrough.sh` 与 `examples/curl_walkthrough.sh`
+    打真实服务均 `exit 0`，关键响应已留存日志；
+  - 一键 `PYTHON=/tmp/packvenv/bin/python PORT=8012 bash scripts/run_selftest.sh`
+    退出码 0：34 passed + 两个样例全过。
+- `/docs` 返回 200（标题已含“显存不足短包拆包”），`/openapi.json`
+  版本 `1.1.0`、**11 个路径**（含两个 split 路由）、14 个 schema、
+  标签含独立的 `split` 分组。
+- `docker-compose.yml` 经 Docker Compose v2.32.4 独立二进制
+  `docker compose config` 校验渲染通过（exit 0）；本沙箱无 Docker daemon/
+  socket/root，无法实际 `up --build`（详见 `TEST_REPORT.md` 第 4 节与第 9 节）。
 
 复现：
 
@@ -317,31 +488,45 @@ pip install -r requirements.txt -r requirements-dev.txt
 pytest -q
 # 或一键：
 PYTHON=python3 bash scripts/run_selftest.sh
+# Docker（在有 Docker 的机器上）：
+docker compose up --build -d && open http://localhost:8000/docs
 ```
 
 ---
 
 ## 9. 待补事项 / 已知限制（交付时如实说明）
 
-1. **Docker 镜像未在本沙箱实际构建**：本环境没有 `docker`/compose 守护进程
-   （也无 root 安装），因此只做了 Compose YAML 结构校验，并以
-   `Dockerfile` 中完全相同的启动命令
-   `uvicorn app.main:app --host 0.0.0.0 --port 8000` 在本机实测通过。
-   在装有 Docker 的机器上 `docker compose up --build` 应可直接启动；
+1. **Docker 镜像未在本沙箱实际构建/启动**：本环境没有 `docker`/compose 守护进程、
+   没有 `/var/run/docker.sock`、无 root/sudo（与基线交付时相同）。已用 Docker Compose
+   v2.32.4 独立二进制执行 `docker compose config` 对 `docker-compose.yml` 做完整 schema
+   渲染校验（exit 0，服务/端口/健康检查均正确；`up --dry-run` 因无 daemon 报
+   `Cannot connect to the Docker daemon`，与预期一致），并用 **Dockerfile 中完全相同的
+   启动命令** `uvicorn app.main:app --host 0.0.0.0 --port 8000` 在本机
+   Python 3.11.2 + 锁定依赖上实测全部流程（含 `/docs` 200、拆包样例 92 项）。
+   在装有 Docker 的机器上 `docker compose up --build -d` 应可直接启动；
    首次构建需访问 PyPI 与 Docker Hub 拉取 `python:3.11-slim`。
-2. **纯内存存储、单进程**：轮次/包状态不持久化，容器重启或多副本会丢状态，
+2. **纯内存存储、单进程**：轮次/包/拆包计划状态不持久化，容器重启或多副本会丢状态，
    也不支持多 worker 共享。题目定位是“单训练端打包 API”，单容器足够；
-   若要生产高可用，需把轮次状态迁到 Redis/Postgres 并用分布式锁/队列。
-3. **选包 DP 复杂度**：每次封包 O(候选数 × pack_len)，`pack_len≤256`
+   若要生产高可用，需把轮次状态（含 `splits` 计划与短包游标）迁到 Redis/Postgres
+   并用分布式锁/队列。
+3. **拆包分组是“保序连续切分 + 最长可行前缀”**：保证样本原顺序与最少分组数，
+   但不做跨组重排/子集优化（拆包语义要求按原顺序分发完整样本）。若未来允许在短包间
+   重新组合样本以进一步减少短包数/填充，需要另定义顺序约束并改用 DP 分区。
+   拆包只接受**小于原包长**的新包长，且 `short_pack_len` 同样受 1..256 约束。
+4. **选包 DP 复杂度**：普通封包每次 O(候选数 × pack_len)，`pack_len≤256`
    且测试/样例规模下很快；若单轮积压数万样本且频繁封包，可加
-   bitset 可达性 + 父指针重构、候选窗口或按长度分桶优化。
-4. **`min_tokens` 未强制 ≤ `pack_len`**：允许配置成大于包长
+   bitset 可达性 + 父指针重构、候选窗口或按长度分桶优化。拆包分组为 O(样本数)。
+5. **`min_tokens` 未强制 ≤ `pack_len`**：允许配置成大于包长
    （此时永远无法靠“达期望量”提前封包，只能到时限/finish 封包），
    这是刻意保留的宽松行为（题目只对包长给出 ≤256 的硬约束）；
    如希望开轮即报错，可在 `RoundCreate` 加跨字段校验。
-5. **运维面未加**：尚无鉴权/API Key、速率限制、Prometheus 指标、
+6. **运维面未加**：尚无鉴权/API Key、速率限制、Prometheus 指标、
    结构化日志与轮次 TTL 清理；长期运行的轮次字典需要回收策略。
-6. **掩码格式**：当前返回稠密 0/1 二维数组；若训练端需要，可再提供
+7. **掩码格式**：当前返回稠密 0/1 二维数组；若训练端需要，可再提供
    bool 矩阵、`(row,col)` 稀疏坐标或仅返回 `samples` 分段边界由客户端构造。
-7. 未提交 git commit（按约定仅在用户明确要求时提交）；全部改动在工作区，
-   可随时 `git add` / `git commit`。
+8. **拆包字段的宽容兼容**：`short_pack_len` 是主规范字段，同时接受若干别名
+   （`new_pack_len` 等）与顶层别名路由、查询参数，便于不同调用方接入；
+   若后续确定唯一契约，可收敛别名并在 OpenAPI 中隐藏。
+9. 未提交 git commit（按约定仅在用户明确要求时提交）；全部改动在工作区，
+   可随时 `git add` / `git commit`（当前 git 索引为空是归档解压时的状态，
+   不影响工作区文件与测试）。
