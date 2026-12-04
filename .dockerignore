@@ -1,0 +1,17 @@
+# 版本控制与本地虚拟环境/缓存
+.git/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# 镜像只需要运行时 app/ 与 requirements.txt；以下开发/文档/样例不进镜像
+tests/
+examples/
+scripts/
+README.md
+TEST_REPORT.md
+pytest.ini
+requirements-dev.txt
